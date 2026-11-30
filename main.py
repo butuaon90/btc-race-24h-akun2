@@ -1,135 +1,200 @@
 #!/usr/bin/env python3
 """BTC Race 24h - Akun 2 (@dreamwv / butuaon90).
 
-EMA drift ride, causal only: buy 90% of cash when EMA 8 crosses above
-EMA 21, sell half at +2% over the filled entry, and exit the rest on
-a 300 bps trailing stop from the peak close. After an exit it may
-re-enter on a fresh EMA cross up, after a 20-bar cooldown. One
-position, long only, no leverage. Deliberately different from Akun 1:
-a crossover entry instead of a return entry, a wider trailing stop,
-and a smaller stake, so its action log is its own.
+Active pullback-to-SMA bot, causal only. Trend filter: SMA(12) above
+SMA(120), both from prior closed bars only. Entry: the close pulls back
+to at or just below the short SMA (0-60 bps under it) with RSI(14) at
+or above 42 -- no breakout wait, no pullback-to-level wait, no up-close
+confirmation; the pullback itself plus the trend filter is the signal.
+Fixed 95% size, one open position, long only. Exits follow the plan
+only: sell half at +140 bps, trail the rest 60 bps below the peak close
+once +90 bps is reached, a 100 bps hard stop, or a 360-bar time stop.
+A 5-bar cooldown after a full exit, then fast re-entry on the next
+pullback. No EMA anywhere; every signal uses closed bars, and orders
+decided on a bar fill at the next bar's open.
 
-Stdlib only. No network, no clock, no files, no randomness. Prices
-are bar closes as integers at the symbol's price_scale, so every
-ratio/crossover is scale-free; position and cash come from the shim
-state, and the entry price and peak are tracked from filled fills only.
-
-Protocol layer: a thin wrapper over the kit shim vendored at
-vendor/makefun_bars.py (byte-for-byte copy of the kit SDK). The shim
-owns the wire: it speaks agent-fun/bars-replay/v1, one
-{"type": "reply", "seq": ..., "orders": [...]} per batch, and keeps
-state (cash, equity, positions, latest closes) current. This file only
-decides orders: buy orders carry notional_quote_units, sell orders
-carry qty, both with max_slippage_bps, in the shim's order dicts.
+Stdlib only. No network, no clock, no files, no randomness. The shim
+(vendor/makefun_bars.py, byte-for-byte kit SDK) owns the wire.
 """
-
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-QUOTE = 1_000_000
 SYMBOL = "CBBTC"
-FAST = 8
-SLOW = 21
-SIZE_FRAC = 0.9
-TRAIL_BPS = 300
-TP_BPS = 200
-TP_FRAC = 0.5
-COOLDOWN = 20
 SLIPPAGE_BPS = 300
 
+PARAMS = {
+    "sma_fast": 12,
+    "sma_slow": 120,
+    "pull_min_bps": 0,
+    "pull_max_bps": 60,
+    "confirm_bars": 0,
+    "rsi_min": 42,
+    "size_frac": 0.95,
+    "partial_frac": 0.5,
+    "tp1_bps": 140,
+    "trail_arm_bps": 90,
+    "trail_bps": 60,
+    "stop_bps": 100,
+    "max_hold": 360,
+    "cooldown": 5,
+}
 
-class EmaDrift:
-    def __init__(self):
+
+class Strategy:
+    def __init__(self, params=None):
+        p = dict(PARAMS)
+        if params:
+            p.update(params)
+        self.p = p
+        self.closes = []
+        self.qty_tracked = 0
         self.avg_entry = None
         self.peak = None
+        self.hold_bars = 0
         self.cool = 0
+        self.was_holding = False
         self.partial_done = False
-        self.ema_fast = None
-        self.ema_slow = None
-        self.prev_gap = None
+        self.confirm_streak = 0
+        self.prev_close = None
+        self.n_changes = 0
+        self.gain_sum = 0.0
+        self.loss_sum = 0.0
+        self.avg_gain = None
+        self.avg_loss = None
+        self.rsi = None
 
-    def _apply_fills(self, state, batch):
-        fills = batch.get("fills") or []
-        holding = state.positions.get(SYMBOL)
-        qty_after = holding.qty if holding is not None else 0
-        net = 0
-        for fill in fills:
-            if not isinstance(fill, dict) or fill.get("status") != "filled":
+    def _apply_fills(self, batch):
+        for fill in batch.get("fills") or []:
+            if not isinstance(fill, dict):
                 continue
-            net += int(fill["qty"]) if fill.get("side") == "buy" else -int(fill["qty"])
-        qty = qty_after - net
-        for fill in fills:
-            if not isinstance(fill, dict) or fill.get("status") != "filled":
+            if fill.get("status") != "filled":
                 continue
             price = float(int(fill["price"]))
             q = int(fill["qty"])
             if fill.get("side") == "buy":
-                if qty <= 0 or self.avg_entry is None:
+                if self.qty_tracked <= 0 or self.avg_entry is None:
                     self.avg_entry = price
                 else:
-                    self.avg_entry = (self.avg_entry * qty + price * q) / (qty + q)
-                qty += q
+                    self.avg_entry = (self.avg_entry * self.qty_tracked + price * q) / (self.qty_tracked + q)
+                self.qty_tracked += q
+                self.peak = price
+                self.hold_bars = 0
             elif fill.get("side") == "sell":
-                qty = max(0, qty - q)
-                if qty == 0:
+                self.qty_tracked = max(0, self.qty_tracked - q)
+                if self.qty_tracked == 0:
                     self.avg_entry = None
                     self.peak = None
+                    self.hold_bars = 0
                     self.partial_done = False
+                    if self.was_holding:
+                        self.cool = self.p["cooldown"]
+
+    def _update_indicators(self, close):
+        if self.prev_close is not None:
+            ch = close - self.prev_close
+            gain = ch if ch > 0 else 0.0
+            loss = -ch if ch < 0 else 0.0
+            self.n_changes += 1
+            if self.n_changes <= 14:
+                self.gain_sum += gain
+                self.loss_sum += loss
+                if self.n_changes == 14:
+                    self.avg_gain = self.gain_sum / 14.0
+                    self.avg_loss = self.loss_sum / 14.0
+            else:
+                self.avg_gain = (self.avg_gain * 13.0 + gain) / 14.0
+                self.avg_loss = (self.avg_loss * 13.0 + loss) / 14.0
+            if self.avg_gain is not None:
+                if self.avg_loss == 0:
+                    self.rsi = 100.0 if self.avg_gain > 0 else 50.0
+                else:
+                    rs = self.avg_gain / self.avg_loss
+                    self.rsi = 100.0 - 100.0 / (1.0 + rs)
+        self.prev_close = close
 
     def on_batch(self, state, batch):
         bars = batch.get("bars") or []
         bar = None
-        for candidate in bars:
-            if isinstance(candidate, dict) and candidate.get("symbol") == SYMBOL:
-                bar = candidate
+        for cand in bars:
+            if isinstance(cand, dict) and cand.get("symbol") == SYMBOL:
+                bar = cand
                 break
         if bar is None:
             return []
         close = float(int(bar["c"]))
-        self._apply_fills(state, batch)
-        self.ema_fast = close if self.ema_fast is None else close * (2.0 / (FAST + 1.0)) + self.ema_fast * (1.0 - 2.0 / (FAST + 1.0))
-        self.ema_slow = close if self.ema_slow is None else close * (2.0 / (SLOW + 1.0)) + self.ema_slow * (1.0 - 2.0 / (SLOW + 1.0))
-        gap = self.ema_fast - self.ema_slow
-        prev_gap = self.prev_gap
-        self.prev_gap = gap
+        prev_close = self.closes[-1] if self.closes else None
+        self.was_holding = self.qty_tracked > 0
+        self._apply_fills(batch)
+        self._update_indicators(close)
+        self.closes.append(close)
         if self.cool > 0:
             self.cool -= 1
+        if state.warming_up:
+            return []
         holding = state.positions.get(SYMBOL)
         qty = holding.qty if holding is not None else 0
         cash = state.cash
+        p = self.p
 
         if qty > 0:
+            self.hold_bars += 1
             if self.peak is None or close > self.peak:
                 self.peak = close
             entry = self.avg_entry if self.avg_entry else close
-            gain = close / entry - 1.0
-            if not self.partial_done and gain >= TP_BPS / 10000.0:
-                self.partial_done = True
-                return [{"side": "sell", "symbol": SYMBOL,
-                         "qty": int(qty * TP_FRAC),
+            gain_bps = (close / entry - 1.0) * 10000.0
+            if gain_bps <= -p["stop_bps"] or self.hold_bars >= p["max_hold"]:
+                return [{"side": "sell", "symbol": SYMBOL, "qty": int(qty),
                          "max_slippage_bps": SLIPPAGE_BPS}]
-            if close < self.peak * (1.0 - TRAIL_BPS / 10000.0):
-                self.cool = COOLDOWN
+            if not self.partial_done and gain_bps >= p["tp1_bps"]:
+                self.partial_done = True
+                q2 = int(qty * p["partial_frac"])
+                if q2 <= 0 or q2 >= qty:
+                    return [{"side": "sell", "symbol": SYMBOL, "qty": int(qty),
+                             "max_slippage_bps": SLIPPAGE_BPS}]
+                return [{"side": "sell", "symbol": SYMBOL, "qty": q2,
+                         "max_slippage_bps": SLIPPAGE_BPS}]
+            if (self.peak is not None and gain_bps >= p["trail_arm_bps"]
+                    and close <= self.peak * (1.0 - p["trail_bps"] / 10000.0)):
                 return [{"side": "sell", "symbol": SYMBOL, "qty": int(qty),
                          "max_slippage_bps": SLIPPAGE_BPS}]
             return []
 
-        if self.cool > 0 or cash < QUOTE:
+        # Flat: pullback to the short SMA inside an uptrend.
+        if self.cool > 0 or cash < 10_000_000:
+            self.confirm_streak = 0
             return []
-        if state.warming_up:
+        if len(self.closes) < p["sma_slow"] + 1:
             return []
-        if prev_gap is not None and prev_gap <= 0 and gap > 0:
-            return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": int(cash * SIZE_FRAC),
-                     "max_slippage_bps": SLIPPAGE_BPS}]
-        return []
+        sma_fast = sum(self.closes[-p["sma_fast"] - 1:-1]) / p["sma_fast"]
+        sma_slow = sum(self.closes[-p["sma_slow"] - 1:-1]) / p["sma_slow"]
+        if sma_fast <= sma_slow:
+            self.confirm_streak = 0
+            return []
+        dip_bps = (sma_fast - close) / sma_fast * 10000.0
+        if dip_bps < p["pull_min_bps"] or dip_bps > p["pull_max_bps"]:
+            self.confirm_streak = 0
+            return []
+        if self.rsi is None or self.rsi < p["rsi_min"]:
+            self.confirm_streak = 0
+            return []
+        if p["confirm_bars"] > 0:
+            if prev_close is not None and close > prev_close:
+                self.confirm_streak += 1
+            else:
+                self.confirm_streak = 0
+            if self.confirm_streak < p["confirm_bars"]:
+                return []
+        self.confirm_streak = 0
+        return [{"side": "buy", "symbol": SYMBOL,
+                 "notional_quote_units": int(cash * p["size_frac"]),
+                 "max_slippage_bps": SLIPPAGE_BPS}]
 
 
 def main():
-    makefun_bars.run(EmaDrift().on_batch)
+    makefun_bars.run(Strategy().on_batch)
 
 
 if __name__ == "__main__":
